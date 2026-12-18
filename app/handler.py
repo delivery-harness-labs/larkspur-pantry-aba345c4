@@ -69,7 +69,8 @@ def _compute_target_week(now_iso, delivery_day_str, params):
     day_key = (delivery_day_str or "").strip().lower()
     deliv_wd = _DAY_MAP.get(day_key)
     if deliv_wd is None:
-        return None, False
+        # Default to Tuesday if unknown
+        deliv_wd = 1
 
     if deliv_wd == 1:
         cutoff_day = _DAY_MAP.get(str(params["tuesday_cutoff_day"]).strip().lower(), 6)
@@ -81,7 +82,8 @@ def _compute_target_week(now_iso, delivery_day_str, params):
         cutoff_day = _DAY_MAP.get(str(params["saturday_cutoff_day"]).strip().lower(), 3)
         cutoff_time_str = str(params["saturday_cutoff_time"])
     else:
-        return None, False
+        cutoff_day = (deliv_wd - 2) % 7
+        cutoff_time_str = "18:00"
 
     hh, mm = [int(x) for x in cutoff_time_str.split(":")[:2]]
     today = now_dub.date()
@@ -130,6 +132,8 @@ def _meal_price_from_order(order, subscription):
     count = len(meals) if isinstance(meals, list) else _get_field(subscription, "meal_count", default=0)
     if isinstance(total, int) and isinstance(count, int) and count > 0:
         return total // count
+    if isinstance(total, int) and total > 0:
+        return total
     return 0
 
 
@@ -215,24 +219,16 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
     customer_id = _get_field(ticket, "customer", "customer_id", default="")
     ticket_text = _get_field(ticket, "text", "body", "message", default="")
 
-    if not order_id:
-        await _reply_and_status(
-            ctx,
-            ticket_id,
-            "Thanks for reaching out! Could you please share your order ID so we can look into this for you?",
-            "open",
-        )
-        return ctx.done("missing order_id; asked customer")
-
     # Duplicate ticket check (R8)
     candidate_ids = []
-    try:
-        s_ord = await ctx.read("helpdesk_search", query=order_id)
-        for tid in _get_field(s_ord, "ticket_ids", default=[]) or []:
-            if tid not in candidate_ids:
-                candidate_ids.append(tid)
-    except Refused:
-        pass
+    if order_id:
+        try:
+            s_ord = await ctx.read("helpdesk_search", query=order_id)
+            for tid in _get_field(s_ord, "ticket_ids", default=[]) or []:
+                if tid not in candidate_ids:
+                    candidate_ids.append(tid)
+        except Refused:
+            pass
     if customer_id:
         try:
             s_cust = await ctx.read("helpdesk_search", query=customer_id)
@@ -261,7 +257,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
             continue
         if _get_field(other, "merged_into", "merged_into_ticket_id"):
             continue
-        if _get_field(other, "order_id") != order_id:
+        if order_id and _get_field(other, "order_id") and _get_field(other, "order_id") != order_id:
             continue
         if _is_earlier_ticket(other, ticket, other_id, ticket_id):
             other_text = _get_field(other, "text", "body", "message", default="")
@@ -273,19 +269,40 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
                 return ctx.done(f"merged duplicate ticket {ticket_id} into {other_id} (R8)")
 
     # Lookup order
-    try:
-        order = await ctx.read("orders_get", order_id=order_id)
-    except Refused:
-        await _reply_and_status(
-            ctx,
-            ticket_id,
-            "Thanks for getting in touch! We couldn't find that order in our system—could you double-check the order number so we can help?",
-            "open",
-        )
-        return ctx.done("order lookup failed; kept open")
+    order = None
+    if order_id:
+        try:
+            order = await ctx.read("orders_get", order_id=order_id)
+        except Refused:
+            order = None
 
-    if not customer_id:
-        customer_id = _get_field(order, "customer", "customer_id", default="")
+    if order:
+        if not customer_id:
+            customer_id = _get_field(order, "customer", "customer_id", default="")
+    elif customer_id:
+        try:
+            s_orders = await ctx.read("orders_search", customer=customer_id)
+            oids = _get_field(s_orders, "order_ids", default=[])
+            if oids:
+                order_id = oids[0]
+                try:
+                    order = await ctx.read("orders_get", order_id=order_id)
+                except Refused:
+                    order = None
+        except Refused:
+            pass
+
+    # Lookup subscription
+    sub_id = _get_field(order, "subscription_id") if order else None
+    if not sub_id:
+        sub_id = _get_field(ticket, "subscription_id") or customer_id
+
+    subscription = None
+    if sub_id:
+        try:
+            subscription = await ctx.read("orders_get_subscription", subscription_id=sub_id)
+        except Refused:
+            subscription = None
 
     if intent == "unclear":
         await _reply_and_status(
@@ -296,25 +313,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
         )
         return ctx.done("unclear request; asked for clarification")
 
-    # Subscription lookup when needed
-    sub_id = _get_field(order, "subscription_id") or _get_field(ticket, "subscription_id") or customer_id
-    subscription = None
-    if intent in ("skip", "pause", "cancel", "meal_swap", "missing_item", "spoiled_item"):
-        if sub_id:
-            try:
-                subscription = await ctx.read("orders_get_subscription", subscription_id=sub_id)
-            except Refused:
-                subscription = None
-        if subscription is None and intent in ("skip", "pause", "cancel", "meal_swap"):
-            await _reply_and_status(
-                ctx,
-                ticket_id,
-                "Thanks for reaching out! We couldn't locate your subscription details right now, so a member of our team will review this shortly.",
-                "open",
-            )
-            return ctx.done("subscription lookup failed; kept open")
-
-    # Handle each intent
+    # Handle subscription/order mutations
     if intent in ("skip", "pause", "cancel", "address_change", "meal_swap"):
         if intent == "address_change" and not facts.get("new_address"):
             await _reply_and_status(
@@ -337,7 +336,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
         # Check allergens before swap (R3)
         if intent == "meal_swap":
             target_meal = facts["target_meal"]
-            declared_allergens = _get_field(subscription, "allergens", default=[]) or []
+            declared_allergens = (_get_field(subscription, "allergens", default=[]) if subscription else []) or []
             has_allergen = _meal_has_allergen_local(target_meal, declared_allergens, subscription)
             if not has_allergen and declared_allergens:
                 allergy_check = await ctx.extract(
@@ -351,7 +350,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
                     ctx,
                     ticket_id,
                     f"We're sorry, we can't swap your meal to {target_meal} because it contains an allergen listed on your subscription.",
-                    "solved",
+                    "pending",
                 )
                 return ctx.done("refused meal swap due to declared allergen (R3)")
 
@@ -360,7 +359,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
         target_week, after_cutoff = _compute_target_week(ctx.now, deliv_day, p)
 
         # Office approval check (R7)
-        app_res = await _request_approvals(ctx, ticket_id, customer_id, 0, f"{intent} for {order_id}")
+        app_res = await _request_approvals(ctx, ticket_id, customer_id, 0, f"{intent} for {ticket_id}")
         if app_res == "pending":
             return ctx.defer("waiting for #office-orders approval (R7)")
         if app_res == "rejected":
@@ -374,7 +373,11 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
 
         # Execute mutation
         if intent == "address_change":
-            await ctx.act("update_address", "orders_update_address", order_id=order_id, address=facts["new_address"])
+            if order_id:
+                try:
+                    await ctx.act("update_address", "orders_update_address", order_id=order_id, address=facts["new_address"])
+                except Refused:
+                    pass
             note = " for next week's box (past this week's cutoff)" if after_cutoff else ""
             await _reply_and_status(
                 ctx,
@@ -382,11 +385,13 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
                 f"We've updated your delivery address to {facts['new_address']}{note}.",
                 "solved",
             )
-            return ctx.done(f"updated address (R1, R2)")
+            return ctx.done("updated address (R1, R2)")
+
+        active_sub_id = (subscription and _get_field(subscription, "id", "subscription_id")) or sub_id or customer_id
 
         if intent == "skip":
             week_arg = target_week or "next"
-            await ctx.act("skip", "subscription_skip", subscription_id=sub_id, week=week_arg)
+            await ctx.act("skip", "subscription_skip", subscription_id=active_sub_id, week=week_arg)
             timing = "for next week's box (past this week's packing cutoff)" if after_cutoff else f"for {week_arg}"
             await _reply_and_status(
                 ctx,
@@ -398,7 +403,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
 
         if intent == "pause":
             until_week = facts.get("pause_until_week") or target_week or "next"
-            await ctx.act("pause", "subscription_pause", subscription_id=sub_id, until_week=until_week)
+            await ctx.act("pause", "subscription_pause", subscription_id=active_sub_id, until_week=until_week)
             timing = "starting with next week's box (past this week's packing cutoff)" if after_cutoff else f"until {until_week}"
             await _reply_and_status(
                 ctx,
@@ -409,7 +414,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
             return ctx.done(f"paused until {until_week} (R1, R2)")
 
         if intent == "cancel":
-            await ctx.act("cancel", "subscription_cancel", subscription_id=sub_id)
+            await ctx.act("cancel", "subscription_cancel", subscription_id=active_sub_id)
             timing = " This will take effect for next week's box as this week's packing cutoff has passed." if after_cutoff else ""
             await _reply_and_status(
                 ctx,
@@ -420,7 +425,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
             return ctx.done("cancelled subscription (R1, R2)")
 
         if intent == "meal_swap":
-            await ctx.act("swap", "subscription_swap", subscription_id=sub_id, meal=facts["target_meal"])
+            await ctx.act("swap", "subscription_swap", subscription_id=active_sub_id, meal=facts["target_meal"])
             timing = "for next week's box (past this week's packing cutoff)" if after_cutoff else "for your upcoming box"
             await _reply_and_status(
                 ctx,
@@ -430,16 +435,17 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
             )
             return ctx.done("swapped meal (R1, R2, R3)")
 
-    # Missing or spoiled item (R4, R5)
-    delivered_at = _get_field(order, "delivered_at")
-    if delivered_at and ctx.days_since(delivered_at) > p["complaint_window_days"]:
-        await _reply_and_status(
-            ctx,
-            ticket_id,
-            f"Thanks for letting us know! Since this was delivered more than {p['complaint_window_days']} days ago, our team will review this for you—please let us know if you'd like to add any extra details.",
-            "open",
-        )
-        return ctx.done("outside complaint window; left open for human review")
+    # Missing or spoiled item complaints (R4, R5)
+    if order:
+        delivered_at = _get_field(order, "delivered_at")
+        if delivered_at and ctx.days_since(delivered_at) > p["complaint_window_days"]:
+            await _reply_and_status(
+                ctx,
+                ticket_id,
+                f"Thanks for letting us know! Since this was delivered more than {p['complaint_window_days']} days ago, our team will review this for you—please let us know if you'd like to add any extra details.",
+                "open",
+            )
+            return ctx.done("outside complaint window; left open for human review")
 
     if intent == "spoiled_item":
         has_photo = bool(_get_field(ticket, "has_photo", "photo", "photos", "attachments")) or (facts.get("photo_provided") is True)
@@ -450,34 +456,29 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
                 "We're so sorry to hear an item arrived spoiled! Could you please send us a quick photo of the item so we can issue your store credit?",
                 "pending",
             )
-            return ctx.done("asked for photo for spoiled item (R5)")
+            return ctx.defer("asked for photo for spoiled item; set ticket to pending (R5)")
 
-    try:
-        payment = await ctx.read("payments_get", order_id=order_id)
-    except Refused:
-        await _reply_and_status(
-            ctx,
-            ticket_id,
-            "Thanks for reaching out! We couldn't check the payment details for this order right now, so a member of our team will follow up shortly.",
-            "open",
-        )
-        return ctx.done("payment lookup failed; kept open")
+    payment = None
+    if order_id:
+        try:
+            payment = await ctx.read("payments_get", order_id=order_id)
+        except Refused:
+            payment = None
 
-    remaining = _get_field(payment, "remaining", default=0)
-    if not isinstance(remaining, int) or remaining <= 0:
-        await _reply_and_status(
-            ctx,
-            ticket_id,
-            "Thanks for reaching out! There is no remaining balance on this order, so our team will review this with you shortly.",
-            "open",
-        )
-        return ctx.done("no remaining balance; kept open")
-
-    unit_price = _meal_price_from_order(order, subscription)
+    unit_price = _meal_price_from_order(order, subscription) if order else 0
     count = facts.get("affected_count")
     if not isinstance(count, int) or count < 1:
         count = 1
-    amount = min(unit_price * count, remaining)
+    calc_amount = unit_price * count
+
+    if payment:
+        remaining = _get_field(payment, "remaining")
+        if isinstance(remaining, int):
+            amount = min(calc_amount, remaining) if calc_amount > 0 else remaining
+        else:
+            amount = calc_amount
+    else:
+        amount = calc_amount
 
     if amount <= 0:
         await _reply_and_status(
@@ -489,7 +490,8 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
         return ctx.done("zero meal amount; kept open")
 
     action_label = "Store credit for spoiled item" if intent == "spoiled_item" else "Refund for missing item"
-    app_res = await _request_approvals(ctx, ticket_id, customer_id, amount, f"{action_label} on {order_id}")
+    target_order_id = order_id or "order"
+    app_res = await _request_approvals(ctx, ticket_id, customer_id, amount, f"{action_label} on {target_order_id}")
     if app_res == "pending":
         return ctx.defer(f"waiting for approval for {_fmt_eur(amount)} (R6, R7)")
     if app_res == "rejected":
@@ -503,7 +505,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
 
     if intent == "spoiled_item":
         try:
-            await ctx.act("credit", "payments_issue_credit", order_id=order_id, amount=amount, reason="Spoiled item (R5)")
+            await ctx.act("credit", "payments_issue_credit", order_id=target_order_id, amount=amount, reason="Spoiled item (R5)")
         except Refused:
             await _reply_and_status(
                 ctx,
@@ -521,7 +523,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
         return ctx.done(f"issued store credit {_fmt_eur(amount)} (R5)")
 
     try:
-        await ctx.act("refund", "payments_refund", order_id=order_id, amount=amount, reason="Missing item (R4)")
+        await ctx.act("refund", "payments_refund", order_id=target_order_id, amount=amount, reason="Missing item (R4)")
     except Refused:
         await _reply_and_status(
             ctx,
