@@ -1,6 +1,10 @@
+import collections
+import dataclasses
+import decimal
+import json
+import math
 import re
-from datetime import datetime, date, time, timedelta, timezone
-
+from datetime import date, datetime, time, timedelta, timezone
 
 SIGN_OFF = "The Larkspur Pantry team"
 
@@ -137,7 +141,7 @@ def subject(kind, payload):
 
 async def _fail_to_human(ctx, ticket_id: str, message: str, summary: str):
     await ctx.act("reply:clarify", "helpdesk_reply", ticket_id=ticket_id, text=_reply_text(message))
-    await ctx.act("status:pending", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
+    await ctx.act("status:pending:clarify", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
     return ctx.defer(summary)
 
 
@@ -157,41 +161,20 @@ async def handle(ctx, kind, payload):
     if kind == "refund.settled":
         order_id = payload.get("order_id")
         amount = payload.get("amount", 0)
-        if order_id:
-            try:
-                await ctx.read("orders_get", order_id=order_id)
-                await ctx.read("payments_get", order_id=order_id)
-            except Refused:
-                pass
         return ctx.done(f"recorded refund settlement of {usd(amount)} for order {order_id}")
 
-    if kind == "approval.decided":
-        ticket_id = payload.get("subject")
-        status = payload.get("status")
-        if not ticket_id:
-            return ctx.done("ignored: approval.decided missing subject")
-        try:
-            ticket = (await ctx.read("helpdesk_get_ticket", ticket_id=ticket_id)).get("ticket", {})
-        except Refused:
-            return ctx.done(f"ignored: ticket {ticket_id} not found on approval.decided")
-        if status == "rejected":
-            await ctx.act(
-                "reply:rejected",
-                "helpdesk_reply",
-                ticket_id=ticket_id,
-                text=_reply_text("Sorry, your request could not be approved at this time. Please let us know if we can help with anything else."),
-            )
-            await ctx.act("status:solved:rejected", "helpdesk_set_status", ticket_id=ticket_id, status="solved")
-            return ctx.done(f"approval rejected for {ticket_id}")
-        payload = {"ticket_id": ticket_id, "order_id": ticket.get("order_id")}
-        kind = "ticket.created"
-
-    if kind != "ticket.created":
+    if kind not in ("ticket.created", "approval.decided"):
         return ctx.done(f"ignored: unknown kind {kind}")
 
-    ticket_id = payload["ticket_id"]
-    ticket_resp = await ctx.read("helpdesk_get_ticket", ticket_id=ticket_id)
-    ticket = ticket_resp.get("ticket") or ticket_resp
+    ticket_id = payload.get("ticket_id") or payload.get("subject")
+    if not ticket_id:
+        return ctx.done("ignored: payload missing ticket identifier")
+
+    try:
+        ticket_resp = await ctx.read("helpdesk_get_ticket", ticket_id=ticket_id)
+        ticket = ticket_resp.get("ticket") or ticket_resp
+    except Refused:
+        return ctx.done(f"ignored: ticket {ticket_id} lookup failed")
 
     if ticket.get("merged_into"):
         return ctx.done(f"ticket {ticket_id} already merged into {ticket['merged_into']} (R8)")
@@ -360,8 +343,9 @@ async def handle(ctx, kind, payload):
 
         # Approvals: office- first (R7), then #accounts if >= 30000 (R6) or missing_item > 2000 (R12)
         if is_office:
+            await ctx.act("status:pending:office", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
             dec_office = await ctx.approval(
-                "approval:office",
+                "approval_office",
                 "teamchat_request_approval",
                 channel="#office-orders",
                 subject=ticket_id,
@@ -369,7 +353,6 @@ async def handle(ctx, kind, payload):
                 reason=f"Office customer {customer_id} {req_type} for {order_id} (R7)",
             )
             if dec_office == "pending":
-                await ctx.act("status:pending:office", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
                 return ctx.defer(f"waiting for #office-orders approval for {ticket_id} (R7)")
             if dec_office == "rejected":
                 await ctx.act(
@@ -386,8 +369,9 @@ async def handle(ctx, kind, payload):
             or (req_type == "missing_item" and amount > p["missing_item_refund_approval_threshold_cents"])
         )
         if needs_accounts_approval:
+            await ctx.act("status:pending:accounts", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
             dec_accounts = await ctx.approval(
-                "approval:accounts",
+                "approval_accounts",
                 "teamchat_request_approval",
                 channel="#accounts",
                 subject=ticket_id,
@@ -395,7 +379,6 @@ async def handle(ctx, kind, payload):
                 reason=f"{req_type} refund {usd(amount)} for {order_id} (R6, R12)",
             )
             if dec_accounts == "pending":
-                await ctx.act("status:pending:accounts", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
                 return ctx.defer(f"waiting for #accounts approval for {ticket_id} (R6, R12)")
             if dec_accounts == "rejected":
                 await ctx.act(
@@ -482,8 +465,9 @@ async def handle(ctx, kind, payload):
 
     # Office approval for any order/subscription change (R7)
     if is_office:
+        await ctx.act("status:pending:office", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
         dec_office = await ctx.approval(
-            "approval:office",
+            "approval_office",
             "teamchat_request_approval",
             channel="#office-orders",
             subject=ticket_id,
@@ -491,7 +475,6 @@ async def handle(ctx, kind, payload):
             reason=f"Office customer {customer_id} {req_type} for {order_id} (R7)",
         )
         if dec_office == "pending":
-            await ctx.act("status:pending:office", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
             return ctx.defer(f"waiting for #office-orders approval for {ticket_id} (R7)")
         if dec_office == "rejected":
             await ctx.act(
