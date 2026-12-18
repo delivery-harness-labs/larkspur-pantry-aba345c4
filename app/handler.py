@@ -69,7 +69,6 @@ def _compute_target_week(now_iso, delivery_day_str, params):
     day_key = (delivery_day_str or "").strip().lower()
     deliv_wd = _DAY_MAP.get(day_key)
     if deliv_wd is None:
-        # Default to Tuesday if unknown
         deliv_wd = 1
 
     if deliv_wd == 1:
@@ -117,16 +116,6 @@ def _is_earlier_ticket(other, current, other_id, current_id):
 
 
 def _meal_price_from_order(order, subscription):
-    items = _get_field(order, "items", "meals")
-    if isinstance(items, list) and items:
-        prices = []
-        for it in items:
-            if isinstance(it, dict):
-                pr = _get_field(it, "price", "amount", "unit_price")
-                if isinstance(pr, int) and pr > 0:
-                    prices.append(pr)
-        if prices:
-            return prices[0]
     total = _get_field(order, "total", "amount", default=0)
     meals = _get_field(subscription, "meals", default=[])
     count = len(meals) if isinstance(meals, list) else _get_field(subscription, "meal_count", default=0)
@@ -137,24 +126,26 @@ def _meal_price_from_order(order, subscription):
     return 0
 
 
-def _meal_has_allergen_local(target_meal, declared_allergens, subscription):
-    if not declared_allergens or not target_meal:
+def _meal_has_allergen(target_meal, subscription):
+    if not target_meal or not subscription:
         return False
-    low_meal = target_meal.lower()
-    for a in declared_allergens:
-        al = str(a).strip().lower()
-        if al and al in low_meal:
+    declared = _get_field(subscription, "allergens", default=[]) or []
+    if not declared:
+        return False
+    dec_set = {str(a).strip().lower() for a in declared if a}
+    low_target = target_meal.strip().lower()
+    for d in dec_set:
+        if d in low_target:
             return True
     meals = _get_field(subscription, "meals", default=[])
     if isinstance(meals, list):
         for m in meals:
             if isinstance(m, dict):
-                name = str(_get_field(m, "name", "title", default="")).lower()
-                if name and name == low_meal:
-                    m_all = _get_field(m, "allergens", default=[])
-                    if isinstance(m_all, list):
-                        dec_set = {str(x).strip().lower() for x in declared_allergens}
-                        for ma in m_all:
+                m_name = str(_get_field(m, "name", "title", default="")).strip().lower()
+                if m_name == low_target:
+                    m_allergens = _get_field(m, "allergens", default=[])
+                    if isinstance(m_allergens, list):
+                        for ma in m_allergens:
                             if str(ma).strip().lower() in dec_set:
                                 return True
     return False
@@ -293,16 +284,18 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
             pass
 
     # Lookup subscription
-    sub_id = _get_field(order, "subscription_id") if order else None
-    if not sub_id:
-        sub_id = _get_field(ticket, "subscription_id") or customer_id
-
+    sub_id = _get_field(ticket, "subscription_id") or (order and _get_field(order, "subscription_id")) or customer_id
     subscription = None
     if sub_id:
         try:
             subscription = await ctx.read("orders_get_subscription", subscription_id=sub_id)
         except Refused:
             subscription = None
+
+    if subscription and not customer_id:
+        customer_id = _get_field(subscription, "customer", "customer_id", default="")
+
+    real_sub_id = _get_field(subscription, "id", "subscription_id") or sub_id
 
     if intent == "unclear":
         await _reply_and_status(
@@ -336,20 +329,11 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
         # Check allergens before swap (R3)
         if intent == "meal_swap":
             target_meal = facts["target_meal"]
-            declared_allergens = (_get_field(subscription, "allergens", default=[]) if subscription else []) or []
-            has_allergen = _meal_has_allergen_local(target_meal, declared_allergens, subscription)
-            if not has_allergen and declared_allergens:
-                allergy_check = await ctx.extract(
-                    f"Meal: {target_meal}. Declared allergens: {', '.join(str(a) for a in declared_allergens)}.",
-                    {"contains_declared_allergen": "true if the meal contains any of the declared allergens, else false"},
-                )
-                if allergy_check.get("contains_declared_allergen") is True:
-                    has_allergen = True
-            if has_allergen:
+            if _meal_has_allergen(target_meal, subscription):
                 await _reply_and_status(
                     ctx,
                     ticket_id,
-                    f"We're sorry, we can't swap your meal to {target_meal} because it contains an allergen listed on your subscription.",
+                    f"We're sorry, we can't swap your meal to {target_meal} because it contains an allergen declared on your subscription.",
                     "pending",
                 )
                 return ctx.done("refused meal swap due to declared allergen (R3)")
@@ -387,11 +371,9 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
             )
             return ctx.done("updated address (R1, R2)")
 
-        active_sub_id = (subscription and _get_field(subscription, "id", "subscription_id")) or sub_id or customer_id
-
         if intent == "skip":
-            week_arg = target_week or "next"
-            await ctx.act("skip", "subscription_skip", subscription_id=active_sub_id, week=week_arg)
+            week_arg = target_week
+            await ctx.act("skip", "subscription_skip", subscription_id=real_sub_id, week=week_arg)
             timing = "for next week's box (past this week's packing cutoff)" if after_cutoff else f"for {week_arg}"
             await _reply_and_status(
                 ctx,
@@ -402,8 +384,8 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
             return ctx.done(f"skipped {week_arg} (R1, R2)")
 
         if intent == "pause":
-            until_week = facts.get("pause_until_week") or target_week or "next"
-            await ctx.act("pause", "subscription_pause", subscription_id=active_sub_id, until_week=until_week)
+            until_week = facts.get("pause_until_week") or target_week
+            await ctx.act("pause", "subscription_pause", subscription_id=real_sub_id, until_week=until_week)
             timing = "starting with next week's box (past this week's packing cutoff)" if after_cutoff else f"until {until_week}"
             await _reply_and_status(
                 ctx,
@@ -414,7 +396,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
             return ctx.done(f"paused until {until_week} (R1, R2)")
 
         if intent == "cancel":
-            await ctx.act("cancel", "subscription_cancel", subscription_id=active_sub_id)
+            await ctx.act("cancel", "subscription_cancel", subscription_id=real_sub_id)
             timing = " This will take effect for next week's box as this week's packing cutoff has passed." if after_cutoff else ""
             await _reply_and_status(
                 ctx,
@@ -425,7 +407,7 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
             return ctx.done("cancelled subscription (R1, R2)")
 
         if intent == "meal_swap":
-            await ctx.act("swap", "subscription_swap", subscription_id=active_sub_id, meal=facts["target_meal"])
+            await ctx.act("swap", "subscription_swap", subscription_id=real_sub_id, meal=facts["target_meal"])
             timing = "for next week's box (past this week's packing cutoff)" if after_cutoff else "for your upcoming box"
             await _reply_and_status(
                 ctx,
@@ -450,13 +432,9 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
     if intent == "spoiled_item":
         has_photo = bool(_get_field(ticket, "has_photo", "photo", "photos", "attachments")) or (facts.get("photo_provided") is True)
         if not has_photo:
-            await _reply_and_status(
-                ctx,
-                ticket_id,
-                "We're so sorry to hear an item arrived spoiled! Could you please send us a quick photo of the item so we can issue your store credit?",
-                "pending",
-            )
-            return ctx.defer("asked for photo for spoiled item; set ticket to pending (R5)")
+            await ctx.act("reply", "helpdesk_reply", ticket_id=ticket_id, text=_sign("We're so sorry to hear an item arrived spoiled! Could you please send us a quick photo of the item so we can issue your store credit?"))
+            await ctx.act("status:pending", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
+            return ctx.done("asked for photo for spoiled item; set ticket to pending (R5)")
 
     payment = None
     if order_id:
@@ -473,8 +451,8 @@ async def _process_ticket(ctx, ticket_id, order_id_hint=None):
 
     if payment:
         remaining = _get_field(payment, "remaining")
-        if isinstance(remaining, int):
-            amount = min(calc_amount, remaining) if calc_amount > 0 else remaining
+        if isinstance(remaining, int) and remaining >= 0:
+            amount = min(calc_amount, remaining)
         else:
             amount = calc_amount
     else:
