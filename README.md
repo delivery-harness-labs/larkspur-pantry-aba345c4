@@ -32,6 +32,17 @@ Version 1.1.0, built from `mold/mold.json` (mold version 2) by the Verified Deli
 - **unclear_or_lookup_failure** When a customer message is ambiguous, an order/subscription lookup returns unknown, or a refund would exceed the remaining balance, perform no mutations, send a short warm reply asking for clarification or explaining the issue, and keep the ticket open/pending for human review. Reason: Róisín did not specify escalation rules for lookup failures or unclear requests. Avoiding mutations when data is missing is the cautious option; alternative was closing the ticket.
 - **packing_report_payload_format** When schedule.packing_report fires, call kitchen_file_packing_report with the current Europe/Dublin ISO week (YYYY-Www) and a concise text summary of scheduled boxes, skips, pauses, swaps, and address changes. Reason: Declan did not specify an exact summary format for kitchen_file_packing_report. Providing the ISO week and a structured plain-text summary satisfies the tool's week and summary arguments.
 
+## Gate
+
+26 of 28 checks passed. The checks are kept outside this repository.
+
+## Known gaps in this release
+
+Released under the harness's pass threshold with these checks failing:
+
+- rule R4: the app ended 'deferred' where 'handled' was expected
+- rule R6: the app ended 'deferred' where 'handled' was expected
+
 ## Layout
 
 ```
