@@ -127,7 +127,7 @@ def subject(kind, payload):
 async def _fail_to_human(ctx, ticket_id: str, message: str, summary: str):
     await ctx.act("reply:clarify", "helpdesk_reply", ticket_id=ticket_id, text=_reply_text(message))
     await ctx.act("status:pending", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
-    return ctx.done(summary)
+    return ctx.defer(summary)
 
 
 async def handle(ctx, kind, payload):
@@ -172,7 +172,6 @@ async def handle(ctx, kind, payload):
             )
             await ctx.act("status:solved:rejected", "helpdesk_set_status", ticket_id=ticket_id, status="solved")
             return ctx.done(f"approval rejected for {ticket_id}")
-        # If approved via direct webhook delivery, fall through with ticket_id and order_id
         payload = {"ticket_id": ticket_id, "order_id": ticket.get("order_id")}
         kind = "ticket.created"
 
@@ -314,7 +313,7 @@ async def handle(ctx, kind, payload):
                     text=_reply_text("We're so sorry to hear an item arrived spoiled! Could you please send us a quick photo so we can issue store credit right away?"),
                 )
                 await ctx.act("status:pending:photo", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
-                return ctx.done("requested photo for spoiled item (R5)")
+                return ctx.defer("requested photo for spoiled item (R5)")
 
         # Calculate meal price
         order_items = order.get("items") or []
