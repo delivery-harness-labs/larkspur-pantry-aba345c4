@@ -45,6 +45,17 @@ def _parse_time(t_str: str) -> time:
     return time(int(parts[0]), int(parts[1]), int(parts[2]) if len(parts) > 2 else 0)
 
 
+def _cutoff_time_str(delivery_day: str, params: dict) -> str:
+    day_key = (delivery_day or "").lower()[:3]
+    if day_key == "tue":
+        return params["tuesday_cutoff_time"]
+    if day_key == "thu":
+        return params["thursday_cutoff_time"]
+    if day_key == "sat":
+        return params["saturday_cutoff_time"]
+    return "18:00"
+
+
 def _cutoff_info(now_dublin: datetime, delivery_day: str, next_delivery_date: str | None, params: dict) -> tuple[bool, str, date]:
     day_key = (delivery_day or "").lower()[:3]
     if day_key == "tue":
@@ -310,7 +321,7 @@ async def handle(ctx, kind, payload):
                     "reply:photo",
                     "helpdesk_reply",
                     ticket_id=ticket_id,
-                    text=_reply_text("We're so sorry to hear an item arrived spoiled! Could you please send us a quick photo so we can issue store credit right away?"),
+                    text=_reply_text("We're so sorry to hear an item arrived spoiled! Could you please send us a quick photo so we can process your refund right away?"),
                 )
                 await ctx.act("status:pending:photo", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
                 return ctx.defer("requested photo for spoiled item (R5)")
@@ -347,7 +358,7 @@ async def handle(ctx, kind, payload):
                 )
             amount = min(amount, int(remaining))
 
-        # Approvals: office- first (R7), then #accounts if >= 30000 (R6)
+        # Approvals: office- first (R7), then #accounts if >= 30000 (R6) or missing_item > 2000 (R12)
         if is_office:
             dec_office = await ctx.approval(
                 "approval:office",
@@ -370,18 +381,22 @@ async def handle(ctx, kind, payload):
                 await ctx.act("status:solved:rejected", "helpdesk_set_status", ticket_id=ticket_id, status="solved")
                 return ctx.done(f"office approval rejected for {ticket_id} (R7)")
 
-        if amount >= p["refund_approval_threshold_cents"]:
+        needs_accounts_approval = (
+            amount >= p["refund_approval_threshold_cents"]
+            or (req_type == "missing_item" and amount > p["missing_item_refund_approval_threshold_cents"])
+        )
+        if needs_accounts_approval:
             dec_accounts = await ctx.approval(
                 "approval:accounts",
                 "teamchat_request_approval",
                 channel="#accounts",
                 subject=ticket_id,
                 amount=amount,
-                reason=f"{req_type} compensation {usd(amount)} for {order_id} (R6)",
+                reason=f"{req_type} refund {usd(amount)} for {order_id} (R6, R12)",
             )
             if dec_accounts == "pending":
                 await ctx.act("status:pending:accounts", "helpdesk_set_status", ticket_id=ticket_id, status="pending")
-                return ctx.defer(f"waiting for #accounts approval for {ticket_id} (R6)")
+                return ctx.defer(f"waiting for #accounts approval for {ticket_id} (R6, R12)")
             if dec_accounts == "rejected":
                 await ctx.act(
                     "reply:rejected:accounts",
@@ -390,18 +405,19 @@ async def handle(ctx, kind, payload):
                     text=_reply_text("Sorry, your refund request could not be approved at this time. Please let us know if we can help with anything else."),
                 )
                 await ctx.act("status:solved:rejected", "helpdesk_set_status", ticket_id=ticket_id, status="solved")
-                return ctx.done(f"accounts approval rejected for {ticket_id} (R6)")
+                return ctx.done(f"accounts approval rejected for {ticket_id} (R6, R12)")
 
+        reason_label = "Missing item" if req_type == "missing_item" else "Spoiled item"
+        try:
+            await ctx.act("refund", "payments_refund", order_id=order_id, amount=amount, reason=f"{reason_label} ({ticket_id})")
+        except Refused:
+            return await _fail_to_human(
+                ctx,
+                ticket_id,
+                "Thanks for your patience! We ran into a snag processing that refund automatically, so our team is reviewing it for you.",
+                "payments_refund refused; held for human review",
+            )
         if req_type == "missing_item":
-            try:
-                await ctx.act("refund", "payments_refund", order_id=order_id, amount=amount, reason=f"Missing item ({ticket_id})")
-            except Refused:
-                return await _fail_to_human(
-                    ctx,
-                    ticket_id,
-                    "Thanks for your patience! We ran into a snag processing that refund automatically, so our team is reviewing it for you.",
-                    "payments_refund refused; held for human review",
-                )
             await ctx.act(
                 "reply:refunded",
                 "helpdesk_reply",
@@ -411,15 +427,14 @@ async def handle(ctx, kind, payload):
             await ctx.act("status:solved", "helpdesk_set_status", ticket_id=ticket_id, status="solved")
             return ctx.done(f"refunded {usd(amount)} for missing item (R4)")
         else:
-            await ctx.act("credit", "payments_issue_credit", order_id=order_id, amount=amount, reason=f"Spoiled item ({ticket_id})")
             await ctx.act(
-                "reply:credited",
+                "reply:refunded",
                 "helpdesk_reply",
                 ticket_id=ticket_id,
-                text=_reply_text(f"So sorry about the spoiled item! We've added {usd(amount)} in store credit to your account."),
+                text=_reply_text(f"So sorry about the spoiled item! We've refunded {usd(amount)} back to your original payment card."),
             )
             await ctx.act("status:solved", "helpdesk_set_status", ticket_id=ticket_id, status="solved")
-            return ctx.done(f"issued {usd(amount)} store credit for spoiled item (R5)")
+            return ctx.done(f"refunded {usd(amount)} for spoiled item (R5)")
 
     # Subscription / order changes: skip, pause, cancel, address_change, meal_swap
     if req_type == "address_change" and not facts.get("new_address"):
@@ -492,8 +507,9 @@ async def handle(ctx, kind, payload):
     after_cutoff, target_week, target_date = _cutoff_info(
         now_dublin, delivery_day, subscription.get("next_delivery_date"), p
     )
+    cutoff_time_str = _cutoff_time_str(delivery_day, p)
     cutoff_note = (
-        f" Because this was requested after the 18:00 packing cutoff, it applies to next week's box ({target_week})."
+        f" Because this was requested after the {cutoff_time_str} packing cutoff, it applies to next week's box ({target_week})."
         if after_cutoff
         else f" This applies to your upcoming box ({target_week})."
     )
